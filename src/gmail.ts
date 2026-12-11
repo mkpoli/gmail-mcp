@@ -409,8 +409,9 @@ function filenameParams(filename: string): { name: string; disposition: string }
 }
 
 // A part's own headers are assembled separately from the message headers, so
-// they never reach foldHeader; an over-long filename would sit on one line past
-// the limit. Refusing is right here because the name has to travel literally.
+// they never reach foldHeader; an over-long filename or Content-ID would sit on
+// one line past the limit. Refusing is right here because the value has to
+// travel literally.
 function assertPartHeaderFits(name: string, value: string): string {
 	if (value.length > MAX_HEADER_RUN) {
 		throw new Error(`${name} is too long to fit a header line`);
@@ -454,10 +455,12 @@ function inlinePart(img: InlineImage): string[] {
 	if (!/^[\w.@-]+$/.test(img.cid)) {
 		throw new Error(`invalid inline image cid: ${img.cid}`);
 	}
+	const type = assertPartHeaderFits("inline image content type", `Content-Type: ${contentType}`);
+	const contentId = assertPartHeaderFits("inline image cid", `Content-ID: <${img.cid}>`);
 	return [
-		`Content-Type: ${contentType}`,
+		type,
 		"Content-Transfer-Encoding: base64",
-		`Content-ID: <${img.cid}>`,
+		contentId,
 		"Content-Disposition: inline",
 		"",
 		normalizeB64(`inline image ${img.cid}`, img.content),
