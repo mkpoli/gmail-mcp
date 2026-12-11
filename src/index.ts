@@ -1028,7 +1028,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 					? "format=full"
 					: `format=metadata${SUMMARY_HEADERS.map((h) => `&metadataHeaders=${h}`).join("")}`;
 				let all: GmailMessage[];
-				let kept: GmailMessage[];
+				let kept: (GmailMessage | { error: string })[];
 				try {
 					const t = await this.api<{ messages?: GmailMessage[] }>(
 						`/threads/${encodeURIComponent(threadId)}?${threadQuery}`,
@@ -1046,12 +1046,11 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 					);
 					all = ids.messages ?? [];
 					const window = all.slice(-maxMessages);
-					const fetched = await this.mapLimited(window, 4, (m) =>
+					kept = await this.mapLimited(window, 4, (m) =>
 						this.api<GmailMessage>(
 							`/messages/${encodeURIComponent(m.id ?? "")}?${includeBodies ? "format=full" : threadQuery}`,
 						),
 					);
-					kept = fetched.filter((m): m is GmailMessage => !("error" in m));
 				}
 				const omitted = all.length - kept.length;
 
@@ -1059,18 +1058,23 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 					return this.text({
 						messageCount: all.length,
 						omitted,
-						messages: kept.map(summarizeMessage),
+						messages: kept.map((m) => ("error" in m ? m : summarizeMessage(m))),
 					});
 				}
 
 				// One budget for the whole thread, split evenly, so a single long
 				// message cannot crowd out the rest and the total stays bounded
 				// however many messages were requested.
-				const perMessage = Math.floor(THREAD_TOTAL_BUDGET / Math.max(kept.length, 1));
-				const messages = await this.mapLimited(kept, 4, async (m) => ({
-					...summarizeMessage(m),
-					body: truncate(await this.messageBody(m), Math.min(perMessage, THREAD_BODY_LIMIT)),
-				}));
+				const loaded = kept.filter((m): m is GmailMessage => !("error" in m)).length;
+				const perMessage = Math.floor(THREAD_TOTAL_BUDGET / Math.max(loaded, 1));
+				const messages = await this.mapLimited(kept, 4, async (m) =>
+					"error" in m
+						? m
+						: {
+								...summarizeMessage(m),
+								body: truncate(await this.messageBody(m), Math.min(perMessage, THREAD_BODY_LIMIT)),
+							},
+				);
 				return this.text({ messageCount: all.length, omitted, messages });
 			},
 		);
