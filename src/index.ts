@@ -81,6 +81,13 @@ const ATTACHMENT_INLINE_LIMIT = 200_000;
 const ACCOUNT_HEADER = "x-gmail-mcp-account";
 // How the agent framework will accept a grant if one is written on the request.
 const PROPS_HEADER = "x-partykit-props";
+// Shared between the Durable Object's ownership checks and the worker boundary,
+// which catches it when a cold session refuses to start for another account.
+const SESSION_OWNER_ERROR = "this MCP session belongs to a different Google account";
+
+function isSessionOwnerError(error: unknown): boolean {
+	return error instanceof Error && error.message.includes(SESSION_OWNER_ERROR);
+}
 // The headers a message summary is built from; nothing else is read.
 const SUMMARY_HEADERS = ["From", "To", "Cc", "Subject", "Date"] as const;
 // How long the account's send-as identities are trusted before being read again.
@@ -223,7 +230,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			if (owner === undefined) {
 				await this.ctx.storage.put("owner", account);
 			} else if (owner !== account) {
-				return new Response("this MCP session belongs to a different Google account", {
+				return new Response(SESSION_OWNER_ERROR, {
 					status: 403,
 				});
 			}
@@ -263,7 +270,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 		const owner = await this.ctx.storage.get<string>("owner");
 		const props = this.grantProps;
 		if (owner !== undefined && props.email.toLowerCase() !== owner) {
-			throw new Error("this MCP session belongs to a different Google account");
+			throw new Error(SESSION_OWNER_ERROR);
 		}
 		return props;
 	}
@@ -287,7 +294,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			return;
 		}
 		if (owner !== caller) {
-			throw new Error("this MCP session belongs to a different Google account");
+			throw new Error(SESSION_OWNER_ERROR);
 		}
 	}
 
@@ -1914,7 +1921,7 @@ const mcpAgent = GmailMCP.serve("/mcp{/:label}?") as {
 	fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response>;
 };
 
-const mcpHandler = {
+export const mcpHandler = {
 	async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
 		const email = (ctx.props as Props | undefined)?.email?.toLowerCase();
 		// The transport copies the request's headers on to the session object, so
@@ -1931,15 +1938,25 @@ const mcpHandler = {
 			// The props go with it: reaching a cold object starts it, and starting
 			// it builds the tool list from the account it belongs to. Without them
 			// it wakes with no identity and fails before it can answer.
-			const session = await getAgentByName<Env, GmailMCP>(
-				env.MCP_OBJECT,
-				`streamable-http:${sessionId}`,
-				{ props: ctx.props as Record<string, unknown> },
-			);
+			// When a cold claimed session is woken by another account, init()
+			// refuses through ownerProps() before isOwnedBy() is reached; turn
+			// that ownership refusal into the same 403 here instead of letting
+			// it bubble out as a 500.
+			let session: Awaited<ReturnType<typeof getAgentByName<Env, GmailMCP>>>;
+			try {
+				session = await getAgentByName<Env, GmailMCP>(
+					env.MCP_OBJECT,
+					`streamable-http:${sessionId}`,
+					{ props: ctx.props as Record<string, unknown> },
+				);
+			} catch (error: unknown) {
+				if (isSessionOwnerError(error)) {
+					return new Response(SESSION_OWNER_ERROR, { status: 403 });
+				}
+				throw error;
+			}
 			if (!(await session.isOwnedBy(email))) {
-				return new Response("this MCP session belongs to a different Google account", {
-					status: 403,
-				});
+				return new Response(SESSION_OWNER_ERROR, { status: 403 });
 			}
 		}
 
