@@ -1166,6 +1166,138 @@ describe("get_thread on a thread too large to read at once", () => {
 		expect(messages[1]?.id).toBe("m39");
 		expect(messages[1]?.body).toBeUndefined();
 	});
+
+	test("preserves full body length in truncation notice after projecting oversize bodies", async () => {
+		const { handlers } = await boot();
+		const ids = Array.from({ length: 6 }, (_, n) => ({ id: `m${n}` }));
+		const hugeBody = "x".repeat(20_000);
+		const encoded = b64url(hugeBody);
+		serveGmail([
+			[/\/threads\/[^?]+\?format=minimal/, () => ({ messages: ids })],
+			[/\/threads\//, () => new Response("thread too large", { status: 413 })],
+			[
+				/\/messages\/m\d+\?/,
+				(url) => {
+					const id = url.match(/m\d+/)?.[0] ?? "m";
+					return message(id, {
+						payload: {
+							mimeType: "text/plain",
+							headers: [{ name: "Subject", value: `Msg ${id}` }],
+							body: { data: encoded },
+						},
+					});
+				},
+			],
+		]);
+		const out = result(
+			await tool(handlers, "get_thread")({ threadId: "t1", maxMessages: 6, includeBodies: true }),
+		);
+		const messages = out.messages as { id: string; body: string }[];
+		expect(messages).toHaveLength(6);
+		for (const msg of messages) {
+			expect(msg.body).toBe(`${"x".repeat(5_000)}\n[truncated: 15000 of 20000 characters omitted]`);
+		}
+	});
+
+	test("counts externalized body fetch failures against loaded budget in oversize fallback", async () => {
+		const { handlers } = await boot();
+		const ids = Array.from({ length: 4 }, (_, n) => ({ id: `m${n}` }));
+		const encoded = b64url("y".repeat(12_000));
+		serveGmail([
+			[/\/threads\/[^?]+\?format=minimal/, () => ({ messages: ids })],
+			[/\/threads\//, () => new Response("thread too large", { status: 413 })],
+			[
+				/\/messages\/m[01]\/attachments\/att-missing/,
+				() => new Response(JSON.stringify({ error: "not found" }), { status: 404 }),
+			],
+			[
+				/\/messages\/m[01]\?/,
+				(url) => {
+					const id = url.match(/m\d+/)?.[0] ?? "m";
+					return message(id, {
+						payload: {
+							mimeType: "text/plain",
+							headers: [{ name: "Subject", value: `Msg ${id}` }],
+							body: { attachmentId: "att-missing", size: 12_000 },
+						},
+					});
+				},
+			],
+			[
+				/\/messages\/m[23]\?/,
+				(url) => {
+					const id = url.match(/m\d+/)?.[0] ?? "m";
+					return message(id, {
+						payload: {
+							mimeType: "text/plain",
+							headers: [{ name: "Subject", value: `Msg ${id}` }],
+							body: { data: encoded },
+						},
+					});
+				},
+			],
+		]);
+		const out = result(
+			await tool(handlers, "get_thread")({ threadId: "t1", maxMessages: 4, includeBodies: true }),
+		);
+		const messages = out.messages as Record<string, unknown>[];
+		expect(messages).toHaveLength(4);
+		expect(messages[0]).toHaveProperty("error");
+		expect(messages[1]).toHaveProperty("error");
+		// 2 loaded messages split 30,000 -> 15,000 each, capped at THREAD_BODY_LIMIT (10,000).
+		expect(messages[2]?.body).toBe(
+			`${"y".repeat(10_000)}\n[truncated: 2000 of 12000 characters omitted]`,
+		);
+		expect(messages[3]?.body).toBe(
+			`${"y".repeat(10_000)}\n[truncated: 2000 of 12000 characters omitted]`,
+		);
+	});
+
+	test("projects each message as it arrives instead of buffering the whole window first", async () => {
+		const { handlers } = await boot();
+		const ids = Array.from({ length: 8 }, (_, n) => ({ id: `m${n}` }));
+		const order: string[] = [];
+		const encoded = b64url("z".repeat(12_000));
+		serveGmail([
+			[/\/threads\/[^?]+\?format=minimal/, () => ({ messages: ids })],
+			[/\/threads\//, () => new Response("thread too large", { status: 413 })],
+			[
+				/\/messages\/(m\d+)\/attachments\/att-body/,
+				(url) => {
+					const id = url.match(/m\d+/)?.[0] ?? "m";
+					order.push(`body:${id}`);
+					return { size: 12_000, data: encoded };
+				},
+			],
+			[
+				/\/messages\/(m\d+)\?/,
+				(url) => {
+					const id = url.match(/m\d+/)?.[0] ?? "m";
+					order.push(`msg:${id}`);
+					return message(id, {
+						payload: {
+							mimeType: "text/plain",
+							headers: [{ name: "Subject", value: `Msg ${id}` }],
+							body: { attachmentId: "att-body", size: 12_000 },
+						},
+					});
+				},
+			],
+		]);
+		const out = result(
+			await tool(handlers, "get_thread")({ threadId: "t1", maxMessages: 8, includeBodies: true }),
+		);
+		const messages = out.messages as { id: string; body: string }[];
+		expect(messages).toHaveLength(8);
+		// With concurrency 4, early messages extract their bodies before the last
+		// message in the window is fetched — proving a single streaming pass rather
+		// than holding all raw messages until a second body-extraction pass.
+		expect(order.indexOf("body:m0")).toBeGreaterThan(-1);
+		expect(order.indexOf("body:m0")).toBeLessThan(order.indexOf("msg:m7"));
+		expect(messages[0]?.body).toBe(
+			`${"z".repeat(3_750)}\n[truncated: 8250 of 12000 characters omitted]`,
+		);
+	});
 });
 
 describe("attachments that arrive whole", () => {

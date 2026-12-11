@@ -1049,8 +1049,9 @@ export function decodeAttachmentText(data: string, mimeType: string, charset: st
 	return mimeType === "text/html" ? htmlToText(text) : text;
 }
 
-export function truncate(text: string, limit: number): string {
-	if (text.length <= limit) return text;
+function safeSliceEnd(text: string, limit: number): number {
+	if (limit <= 0) return 0;
+	if (text.length <= limit) return text.length;
 	// An emoji or other astral character occupies two code units, so a cut at
 	// the limit can land between them and leave a lone surrogate. That survives
 	// JSON but not UTF-8, and a truncated body is also what a reply quotes back
@@ -1058,8 +1059,32 @@ export function truncate(text: string, limit: number): string {
 	const high = text.charCodeAt(limit - 1);
 	const low = text.charCodeAt(limit);
 	const splitsPair = high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff;
-	const end = splitsPair ? limit - 1 : limit;
-	return `${text.slice(0, end)}\n[truncated: ${text.length - end} of ${text.length} characters omitted]`;
+	return splitsPair ? limit - 1 : limit;
+}
+
+export function truncate(text: string, limit: number, totalLength = text.length): string {
+	if (totalLength <= limit) return text;
+	const end = safeSliceEnd(text, limit);
+	return `${text.slice(0, end)}\n[truncated: ${totalLength - end} of ${totalLength} characters omitted]`;
+}
+
+// Copies a bounded prefix into an independent UTF-16 string so engine
+// sliced-string views cannot keep a multi-megabyte body alive after the
+// message is dropped, without altering code units (BOMs or lone surrogates).
+export function boundedPrefix(text: string, limit: number): string {
+	const end = safeSliceEnd(text, limit);
+	if (end === 0) return "";
+	const chunkSize = 8192;
+	const buf = new Uint16Array(Math.min(end, chunkSize));
+	let out = "";
+	for (let offset = 0; offset < end; offset += chunkSize) {
+		const len = Math.min(chunkSize, end - offset);
+		for (let i = 0; i < len; i++) {
+			buf[i] = text.charCodeAt(offset + i);
+		}
+		out += String.fromCharCode(...(len === buf.length ? buf : buf.subarray(0, len)));
+	}
+	return out;
 }
 
 export function summarizeMessage(m: GmailMessage) {
