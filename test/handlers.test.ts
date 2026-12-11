@@ -1427,3 +1427,50 @@ describe("forwarding a long message", () => {
 		expect(carried).not.toContain("truncated:");
 	});
 });
+
+describe("list_drafts", () => {
+	test("fetches draft metadata without unsupported metadataHeaders parameters", async () => {
+		const { handlers } = await boot();
+		serveGmail([
+			[/\/drafts\?/, () => ({ drafts: [{ id: "d1" }], nextPageToken: "tok-2" })],
+			[
+				/\/drafts\/d1\?/,
+				() => ({
+					id: "d1",
+					message: {
+						id: "dm1",
+						snippet: "Draft preview",
+						payload: {
+							headers: [
+								{ name: "To", value: "bob@example.com" },
+								{ name: "Subject", value: "Follow-up" },
+								{ name: "Date", value: "Mon, 1 Jan 2026 00:00:00 +0000" },
+							],
+						},
+					},
+				}),
+			],
+		]);
+
+		const out = result(await tool(handlers, "list_drafts")({ maxResults: 10 }));
+		expect(out).toEqual({
+			nextPageToken: "tok-2",
+			drafts: [
+				{
+					draftId: "d1",
+					messageId: "dm1",
+					to: "bob@example.com",
+					subject: "Follow-up",
+					date: "Mon, 1 Jan 2026 00:00:00 +0000",
+					snippet: "Draft preview",
+				},
+			],
+		});
+
+		const draftGet = requests.find((r) => r.url.includes("/drafts/d1"));
+		expect(draftGet).toBeDefined();
+		const params = new URL(draftGet?.url ?? "").searchParams;
+		expect(params.get("format")).toBe("metadata");
+		expect(params.has("metadataHeaders")).toBe(false);
+	});
+});
