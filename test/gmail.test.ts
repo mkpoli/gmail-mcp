@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
 	b64urlEncode,
 	b64urlToStandard,
+	boundedPrefix,
 	buildRfc822,
 	canonicalAddress,
 	decodeAttachmentText,
@@ -656,6 +657,18 @@ describe("textPartAttachment / decodeAttachmentText / truncate", () => {
 		const text = `${"あ".repeat(3)}👍${"b".repeat(10)}`;
 		// The limit falls inside the emoji, so the cut retreats to before it.
 		expect(truncate(text, 4)).toBe(`${"あ".repeat(3)}\n[truncated: 12 of 15 characters omitted]`);
+	});
+
+	test("boundedPrefix + truncate matches full truncate across surrogate boundaries", () => {
+		const text = `${"あ".repeat(3)}👍${"b".repeat(10)}`;
+		expect(boundedPrefix("", 10)).toBe("");
+		expect(boundedPrefix("short", 10)).toBe("short");
+		for (const cap of [4, 5, 6, text.length]) {
+			const prefix = boundedPrefix(text, cap);
+			for (let limit = 1; limit <= cap; limit++) {
+				expect(truncate(prefix, limit, text.length)).toBe(truncate(text, limit));
+			}
+		}
 	});
 });
 

@@ -7,6 +7,7 @@ import {
 	b64urlEncode,
 	b64urlToBytes,
 	b64urlToStandard,
+	boundedPrefix,
 	buildRfc822,
 	bytesToB64,
 	canonicalAddress,
@@ -448,6 +449,65 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 		);
 		if (!att?.data) return "";
 		return decodeAttachmentText(att.data, ref.mimeType, ref.charset);
+	}
+
+	// One read of a thread returns every message whatever was asked for, so a
+	// long one can be too large to answer at all. Asking for the ids alone is a
+	// few tens of bytes each, and each message in the wanted window is reduced
+	// to its summary and bounded body prefix as it arrives so raw responses
+	// never accumulate across the window.
+	private async getOversizeThread(
+		threadId: string,
+		includeBodies: boolean,
+		maxMessages: number,
+		threadQuery: string,
+	) {
+		const ids = await this.api<{ messages?: { id?: string }[] }>(
+			`/threads/${encodeURIComponent(threadId)}?format=minimal&fields=messages/id`,
+		);
+		const all = ids.messages ?? [];
+		const window = all.slice(-maxMessages);
+		const omitted = all.length - window.length;
+
+		if (!includeBodies) {
+			const messages = await this.mapLimited(window, 4, async (m) =>
+				summarizeMessage(
+					await this.api<GmailMessage>(
+						`/messages/${encodeURIComponent(m.id ?? "")}?${threadQuery}`,
+					),
+				),
+			);
+			return this.text({ messageCount: all.length, omitted, messages });
+		}
+
+		const projected = await this.mapLimited(window, 4, async (m) => {
+			const msg = await this.api<GmailMessage>(
+				`/messages/${encodeURIComponent(m.id ?? "")}?format=full`,
+			);
+			const body = await this.messageBody(msg);
+			return {
+				summary: summarizeMessage(msg),
+				bodyPrefix: boundedPrefix(body, THREAD_BODY_LIMIT),
+				bodyLength: body.length,
+			};
+		});
+
+		// Split the thread budget across messages that actually loaded, then trim
+		// each retained prefix down to that share while preserving its original length.
+		const loaded = projected.filter((m) => !("error" in m)).length;
+		const limit = Math.min(
+			Math.floor(THREAD_TOTAL_BUDGET / Math.max(loaded, 1)),
+			THREAD_BODY_LIMIT,
+		);
+		const messages = projected.map((m) =>
+			"error" in m
+				? m
+				: {
+						...m.summary,
+						body: truncate(m.bodyPrefix, limit, m.bodyLength),
+					},
+		);
+		return this.text({ messageCount: all.length, omitted, messages });
 	}
 
 	// ---- Download links -----------------------------------------------------
@@ -1027,55 +1087,36 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 				const threadQuery = includeBodies
 					? "format=full"
 					: `format=metadata${SUMMARY_HEADERS.map((h) => `&metadataHeaders=${h}`).join("")}`;
-				let all: GmailMessage[];
-				let kept: (GmailMessage | { error: string })[];
 				try {
 					const t = await this.api<{ messages?: GmailMessage[] }>(
 						`/threads/${encodeURIComponent(threadId)}?${threadQuery}`,
 					);
-					all = t.messages ?? [];
-					kept = all.slice(-maxMessages);
+					const all = t.messages ?? [];
+					const kept = all.slice(-maxMessages);
+					const omitted = all.length - kept.length;
+					if (!includeBodies) {
+						return this.text({
+							messageCount: all.length,
+							omitted,
+							messages: kept.map(summarizeMessage),
+						});
+					}
+					// One budget for the whole thread, split evenly, so a single long
+					// message cannot crowd out the rest and the total stays bounded
+					// however many messages were requested.
+					const limit = Math.min(
+						Math.floor(THREAD_TOTAL_BUDGET / Math.max(kept.length, 1)),
+						THREAD_BODY_LIMIT,
+					);
+					const messages = await this.mapLimited(kept, 4, async (m) => ({
+						...summarizeMessage(m),
+						body: truncate(await this.messageBody(m), limit),
+					}));
+					return this.text({ messageCount: all.length, omitted, messages });
 				} catch (e) {
 					if (!(e instanceof GmailApiError) || e.status !== 413) throw e;
-					// One read of a thread returns every message whatever was asked
-					// for, so a long one can be too large to answer at all. Asking
-					// for the ids alone is a few tens of bytes each, and the window
-					// that was wanted is then fetched a message at a time.
-					const ids = await this.api<{ messages?: { id?: string }[] }>(
-						`/threads/${encodeURIComponent(threadId)}?format=minimal&fields=messages/id`,
-					);
-					all = ids.messages ?? [];
-					const window = all.slice(-maxMessages);
-					kept = await this.mapLimited(window, 4, (m) =>
-						this.api<GmailMessage>(
-							`/messages/${encodeURIComponent(m.id ?? "")}?${includeBodies ? "format=full" : threadQuery}`,
-						),
-					);
+					return this.getOversizeThread(threadId, includeBodies, maxMessages, threadQuery);
 				}
-				const omitted = all.length - kept.length;
-
-				if (!includeBodies) {
-					return this.text({
-						messageCount: all.length,
-						omitted,
-						messages: kept.map((m) => ("error" in m ? m : summarizeMessage(m))),
-					});
-				}
-
-				// One budget for the whole thread, split evenly, so a single long
-				// message cannot crowd out the rest and the total stays bounded
-				// however many messages were requested.
-				const loaded = kept.filter((m): m is GmailMessage => !("error" in m)).length;
-				const perMessage = Math.floor(THREAD_TOTAL_BUDGET / Math.max(loaded, 1));
-				const messages = await this.mapLimited(kept, 4, async (m) =>
-					"error" in m
-						? m
-						: {
-								...summarizeMessage(m),
-								body: truncate(await this.messageBody(m), Math.min(perMessage, THREAD_BODY_LIMIT)),
-							},
-				);
-				return this.text({ messageCount: all.length, omitted, messages });
 			},
 		);
 

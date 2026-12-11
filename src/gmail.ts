@@ -1049,8 +1049,8 @@ export function decodeAttachmentText(data: string, mimeType: string, charset: st
 	return mimeType === "text/html" ? htmlToText(text) : text;
 }
 
-export function truncate(text: string, limit: number): string {
-	if (text.length <= limit) return text;
+function safeSliceEnd(text: string, limit: number): number {
+	if (text.length <= limit) return text.length;
 	// An emoji or other astral character occupies two code units, so a cut at
 	// the limit can land between them and leave a lone surrogate. That survives
 	// JSON but not UTF-8, and a truncated body is also what a reply quotes back
@@ -1058,8 +1058,20 @@ export function truncate(text: string, limit: number): string {
 	const high = text.charCodeAt(limit - 1);
 	const low = text.charCodeAt(limit);
 	const splitsPair = high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff;
-	const end = splitsPair ? limit - 1 : limit;
-	return `${text.slice(0, end)}\n[truncated: ${text.length - end} of ${text.length} characters omitted]`;
+	return splitsPair ? limit - 1 : limit;
+}
+
+export function truncate(text: string, limit: number, totalLength = text.length): string {
+	if (totalLength <= limit) return text;
+	const end = safeSliceEnd(text, limit);
+	return `${text.slice(0, end)}\n[truncated: ${totalLength - end} of ${totalLength} characters omitted]`;
+}
+
+// Copies a bounded prefix into an independent string so engine sliced-string
+// views cannot keep a multi-megabyte body alive after the message is dropped.
+export function boundedPrefix(text: string, limit: number): string {
+	const slice = text.length <= limit ? text : text.slice(0, safeSliceEnd(text, limit));
+	return slice.length === 0 ? "" : new TextDecoder().decode(new TextEncoder().encode(slice));
 }
 
 export function summarizeMessage(m: GmailMessage) {
