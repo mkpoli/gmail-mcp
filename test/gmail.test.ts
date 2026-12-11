@@ -1347,6 +1347,47 @@ describe("outgoing message ceilings", () => {
 		).toThrow(/too long/);
 	});
 
+	test("refuses an inline image cid too long for a header line", () => {
+		// "Content-ID: <>" is 14 octets, so an 886-char cid sits at the 900-octet
+		// part-header ceiling and an 887-char cid exceeds it.
+		const maxCid = "a".repeat(886);
+		const raw = buildRfc822({
+			to: "a@example.com",
+			subject: "s",
+			body: "b",
+			htmlBody: `<img src="cid:${maxCid}">`,
+			inlineImages: [{ cid: maxCid, contentType: "image/png", content: btoa("x") }],
+		});
+		expect(raw).toContain(`Content-ID: <${maxCid}>`);
+		for (const line of raw.split("\r\n")) {
+			expect(line.length).toBeLessThanOrEqual(998);
+		}
+
+		expect(() =>
+			buildRfc822({
+				to: "a@example.com",
+				subject: "s",
+				body: "b",
+				htmlBody: "<p>x</p>",
+				inlineImages: [{ cid: "a".repeat(887), contentType: "image/png", content: btoa("x") }],
+			}),
+		).toThrow(/inline image cid is too long to fit a header line/);
+	});
+
+	test("refuses an inline image content type too long for a header line", () => {
+		expect(() =>
+			buildRfc822({
+				to: "a@example.com",
+				subject: "s",
+				body: "b",
+				htmlBody: "<p>x</p>",
+				inlineImages: [
+					{ cid: "logo1", contentType: `image/${"a".repeat(900)}`, content: btoa("x") },
+				],
+			}),
+		).toThrow(/inline image content type is too long to fit a header line/);
+	});
+
 	test("refuses an address header that cannot be folded", () => {
 		expect(() =>
 			buildRfc822({ to: `"${"a".repeat(1200)}" <a@example.com>`, subject: "s", body: "b" }),
