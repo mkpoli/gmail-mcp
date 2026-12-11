@@ -1303,7 +1303,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 				// draft is which; pull the headers that identify them.
 				const detailed = await this.mapLimited(drafts, 8, async (d) => {
 					const full = await this.api<{ message?: GmailMessage }>(
-						`/drafts/${encodeURIComponent(d.id ?? "")}?format=metadata&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date`,
+						`/drafts/${encodeURIComponent(d.id ?? "")}?format=metadata`,
 					);
 					return {
 						draftId: d.id,
