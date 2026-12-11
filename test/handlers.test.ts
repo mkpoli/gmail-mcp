@@ -1091,13 +1091,56 @@ describe("get_thread on a thread too large to read at once", () => {
 			],
 			[/\/messages\/m39/, () => message("m39")],
 		]);
-		const out = result(await tool(handlers, "get_thread")({ threadId: "t1", maxMessages: 2 }));
+		const out = result(
+			await tool(handlers, "get_thread")({ threadId: "t1", maxMessages: 2, includeBodies: true }),
+		);
 		const messages = out.messages as Record<string, unknown>[];
 		expect(out.messageCount).toBe(40);
 		expect(out.omitted).toBe(38);
 		expect(messages).toHaveLength(2);
 		expect(messages[0]).toHaveProperty("error");
 		expect(messages[1]?.id).toBe("m39");
+		expect(messages[1]?.body).toBe("the original body");
+	});
+
+	test("splits the body budget across loaded messages rather than failed fetches", async () => {
+		const { handlers } = await boot();
+		const ids = Array.from({ length: 10 }, (_, n) => ({ id: `m${n}` }));
+		const longBody = "x".repeat(8_000);
+		serveGmail([
+			[/\/threads\/[^?]+\?format=minimal/, () => ({ messages: ids })],
+			[/\/threads\//, () => new Response("thread too large", { status: 413 })],
+			[
+				/\/messages\/m[456]\?/,
+				() => new Response(JSON.stringify({ error: "not found" }), { status: 404 }),
+			],
+			[
+				/\/messages\/m[789]\?/,
+				(url) => {
+					const id = url.match(/m\d+/)?.[0] ?? "m";
+					return message(id, {
+						payload: {
+							mimeType: "text/plain",
+							headers: [{ name: "Subject", value: `Msg ${id}` }],
+							body: { data: b64url(longBody) },
+						},
+					});
+				},
+			],
+		]);
+		const out = result(
+			await tool(handlers, "get_thread")({ threadId: "t1", maxMessages: 6, includeBodies: true }),
+		);
+		const messages = out.messages as Record<string, unknown>[];
+		expect(out.messageCount).toBe(10);
+		expect(out.omitted).toBe(4);
+		expect(messages).toHaveLength(6);
+		for (let i = 0; i < 3; i++) {
+			expect(messages[i]).toHaveProperty("error");
+		}
+		for (let i = 3; i < 6; i++) {
+			expect(messages[i]?.body).toBe(longBody);
+		}
 	});
 
 	test("reports a failed message fetch in place when includeBodies is false", async () => {
@@ -1121,6 +1164,7 @@ describe("get_thread on a thread too large to read at once", () => {
 		expect(messages).toHaveLength(2);
 		expect(messages[0]).toHaveProperty("error");
 		expect(messages[1]?.id).toBe("m39");
+		expect(messages[1]?.body).toBeUndefined();
 	});
 });
 
