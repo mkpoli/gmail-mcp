@@ -663,12 +663,33 @@ describe("textPartAttachment / decodeAttachmentText / truncate", () => {
 		const text = `${"あ".repeat(3)}👍${"b".repeat(10)}`;
 		expect(boundedPrefix("", 10)).toBe("");
 		expect(boundedPrefix("short", 10)).toBe("short");
+		expect(boundedPrefix("short", 0)).toBe("");
+		expect(boundedPrefix("short", -1)).toBe("");
 		for (const cap of [4, 5, 6, text.length]) {
 			const prefix = boundedPrefix(text, cap);
 			for (let limit = 1; limit <= cap; limit++) {
 				expect(truncate(prefix, limit, text.length)).toBe(truncate(text, limit));
 			}
 		}
+	});
+
+	test("boundedPrefix preserves leading BOM, lone surrogates, and multi-chunk prefixes verbatim", () => {
+		const withBom = extractBody({
+			mimeType: "text/plain",
+			body: { data: b64urlEncode("\uFEFF\uFEFFabc") },
+		});
+		expect(boundedPrefix(withBom, 10)).toBe("\uFEFFabc");
+		expect(truncate(boundedPrefix(withBom, 10), 3, withBom.length)).toBe(truncate(withBom, 3));
+
+		const loneHigh = "a\uD800b";
+		const loneLow = "a\uDC00b";
+		expect(boundedPrefix(loneHigh, 10)).toBe(loneHigh);
+		expect(boundedPrefix(loneLow, 10)).toBe(loneLow);
+
+		const multiChunk = `${"x".repeat(9_000)}👍${"y".repeat(2_000)}`;
+		const prefix = boundedPrefix(multiChunk, 10_000);
+		expect(prefix).toBe(multiChunk.slice(0, 10_000));
+		expect(truncate(prefix, 5_000, multiChunk.length)).toBe(truncate(multiChunk, 5_000));
 	});
 });
 
