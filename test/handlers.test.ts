@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import "./runtime-shim";
 
-const { GmailMCP, default: worker } = await import("../src/index");
+const { GmailMCP, mcpHandler, default: worker } = await import("../src/index");
 
 type Handler = (args: Record<string, unknown>) => Promise<{ content: { text: string }[] }>;
 type Route = (url: string, init: RequestInit) => unknown;
@@ -181,6 +181,127 @@ describe("a session started by the wrong grant", () => {
 		serveGmail([[/\/profile/, () => ({ emailAddress: "owner@example.com" })]]);
 		const out = result(await tool(made.handlers, "whoami")({}));
 		expect(out.emailAddress).toBe("owner@example.com");
+	});
+
+	function makeSessionNamespace(options: { owner: string; started: boolean }) {
+		const made = makeAgent(options.owner);
+		made.storage.set("owner", options.owner);
+		let started = options.started;
+		const stub = {
+			setName: async (_name: string, props?: Record<string, unknown>) => {
+				if (started) return;
+				if (props) made.agent.props = props;
+				await (made.agent as { init: () => Promise<void> }).init();
+				started = true;
+			},
+			isOwnedBy: (email: string) =>
+				(made.agent as { isOwnedBy: (e: string) => Promise<boolean> }).isOwnedBy(email),
+		};
+		return {
+			env: {
+				MCP_OBJECT: {
+					idFromName: (name: string) => ({ name }),
+					get: () => stub,
+				},
+			},
+			isStarted: () => started,
+			stub,
+		};
+	}
+
+	function sessionRequest(sessionId: string) {
+		return new Request("https://example.com/mcp", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"mcp-session-id": sessionId,
+			},
+			body: "{}",
+		});
+	}
+
+	test("cold-woken by another account answers 403 instead of throwing 500", async () => {
+		const { env, isStarted, stub } = makeSessionNamespace({
+			owner: "owner@example.com",
+			started: false,
+		});
+		const response = await mcpHandler.fetch(
+			sessionRequest("session-1"),
+			env as never,
+			{
+				props: {
+					email: "intruder@example.com",
+					name: "Intruder",
+					accessToken: "intruder-token",
+					refreshToken: "intruder-refresh",
+					expiresAt: Date.now() + 3_600_000,
+				},
+			} as never,
+		);
+		expect(response.status).toBe(403);
+		expect(await response.text()).toContain("different Google account");
+		expect(isStarted()).toBe(false);
+
+		// The session remains cold and wakes cleanly for its owner on the next call.
+		await stub.setName("streamable-http:session-1", {
+			email: "owner@example.com",
+			name: "Owner",
+			accessToken: "owner-token",
+			refreshToken: "owner-refresh",
+			expiresAt: Date.now() + 3_600_000,
+		});
+		expect(isStarted()).toBe(true);
+		expect(await stub.isOwnedBy("owner@example.com")).toBe(true);
+	});
+
+	test("warm session reached by another account answers 403", async () => {
+		const { env } = makeSessionNamespace({
+			owner: "owner@example.com",
+			started: true,
+		});
+		const response = await mcpHandler.fetch(
+			sessionRequest("session-1"),
+			env as never,
+			{
+				props: {
+					email: "intruder@example.com",
+					name: "Intruder",
+					accessToken: "intruder-token",
+					refreshToken: "intruder-refresh",
+					expiresAt: Date.now() + 3_600_000,
+				},
+			} as never,
+		);
+		expect(response.status).toBe(403);
+		expect(await response.text()).toContain("different Google account");
+	});
+
+	test("cold-wake failure unrelated to ownership still propagates", async () => {
+		const env = {
+			MCP_OBJECT: {
+				idFromName: (name: string) => ({ name }),
+				get: () => ({
+					setName: async () => {
+						throw new Error("storage unavailable");
+					},
+				}),
+			},
+		};
+		await expect(
+			mcpHandler.fetch(
+				sessionRequest("session-1"),
+				env as never,
+				{
+					props: {
+						email: "owner@example.com",
+						name: "Owner",
+						accessToken: "owner-token",
+						refreshToken: "owner-refresh",
+						expiresAt: Date.now() + 3_600_000,
+					},
+				} as never,
+			),
+		).rejects.toThrow("storage unavailable");
 	});
 });
 
