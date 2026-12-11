@@ -1078,6 +1078,50 @@ describe("get_thread on a thread too large to read at once", () => {
 		const threadCall = requests.find((r) => r.url.includes("/threads/"));
 		expect(threadCall?.url).toContain("metadataHeaders=Subject");
 	});
+
+	test("reports a failed message fetch in place instead of counting it as omitted", async () => {
+		const { handlers } = await boot();
+		const ids = Array.from({ length: 40 }, (_, n) => ({ id: `m${n}` }));
+		serveGmail([
+			[/\/threads\/[^?]+\?format=minimal/, () => ({ messages: ids })],
+			[/\/threads\//, () => new Response("thread too large", { status: 413 })],
+			[
+				/\/messages\/m38/,
+				() => new Response(JSON.stringify({ error: "not found" }), { status: 404 }),
+			],
+			[/\/messages\/m39/, () => message("m39")],
+		]);
+		const out = result(await tool(handlers, "get_thread")({ threadId: "t1", maxMessages: 2 }));
+		const messages = out.messages as Record<string, unknown>[];
+		expect(out.messageCount).toBe(40);
+		expect(out.omitted).toBe(38);
+		expect(messages).toHaveLength(2);
+		expect(messages[0]).toHaveProperty("error");
+		expect(messages[1]?.id).toBe("m39");
+	});
+
+	test("reports a failed message fetch in place when includeBodies is false", async () => {
+		const { handlers } = await boot();
+		const ids = Array.from({ length: 40 }, (_, n) => ({ id: `m${n}` }));
+		serveGmail([
+			[/\/threads\/[^?]+\?format=minimal/, () => ({ messages: ids })],
+			[/\/threads\//, () => new Response("thread too large", { status: 413 })],
+			[
+				/\/messages\/m38/,
+				() => new Response(JSON.stringify({ error: "not found" }), { status: 404 }),
+			],
+			[/\/messages\/m39/, () => message("m39")],
+		]);
+		const out = result(
+			await tool(handlers, "get_thread")({ threadId: "t1", maxMessages: 2, includeBodies: false }),
+		);
+		const messages = out.messages as Record<string, unknown>[];
+		expect(out.messageCount).toBe(40);
+		expect(out.omitted).toBe(38);
+		expect(messages).toHaveLength(2);
+		expect(messages[0]).toHaveProperty("error");
+		expect(messages[1]?.id).toBe("m39");
+	});
 });
 
 describe("attachments that arrive whole", () => {
