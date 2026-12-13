@@ -483,7 +483,7 @@ export function buildRfc822({
 	cc,
 	bcc,
 	from,
-	subject,
+	subject: rawSubject,
 	body,
 	htmlBody,
 	attachments = [],
@@ -509,7 +509,11 @@ export function buildRfc822({
 	if (cc) assertHeaderSafe("Cc", cc);
 	if (bcc) assertHeaderSafe("Bcc", bcc);
 	if (from) assertHeaderSafe("From", from);
-	assertHeaderSafe("Subject", subject);
+	// A subject is free text, so a line break in one is folded to a space the
+	// way reply_all and forward_message already do; that keeps it on one header
+	// line. Address and message-id fields stay strict: a break there is never
+	// ordinary input.
+	const subject = assertHeaderSafe("Subject", singleLine(rawSubject));
 	if (inReplyTo) assertLiteralFits("In-Reply-To", assertHeaderSafe("In-Reply-To", inReplyTo));
 	if (references) assertLiteralFits("References", assertHeaderSafe("References", references));
 	for (const [name, value] of [
@@ -665,9 +669,9 @@ export function replyRecipients(fields: {
 }
 
 // A subject read from received mail can still hold a line break: Gmail returns
-// some notification subjects with a trailing newline. A header built from one
-// is refused on the way out, which would leave those messages impossible to
-// answer or pass on, so the value is put back on a single line first.
+// some notification subjects with a trailing newline, and a model passes it on
+// as read. Collapsing each break, with the whitespace that follows it, to one
+// space puts the value back on a single line, so it can never open a header.
 function singleLine(value: string): string {
 	return value.replace(/[\r\n]+[ \t]*/g, " ").trim();
 }

@@ -104,14 +104,11 @@ describe("buildRfc822", () => {
 		expect(raw).toContain("Subject: plain subject");
 	});
 
-	test("rejects CRLF injection in every header field", () => {
+	test("rejects CRLF injection in address and message-id headers", () => {
 		const evil = "x@example.com\r\nBcc: attacker@evil.com";
 		expect(() => buildRfc822({ to: evil, subject: "s", body: "b" })).toThrow(/To header/);
 		expect(() => buildRfc822({ to: "a@example.com", cc: evil, subject: "s", body: "b" })).toThrow(
 			/Cc header/,
-		);
-		expect(() => buildRfc822({ to: "a@example.com", subject: "s\nX-Evil: 1", body: "b" })).toThrow(
-			/Subject header/,
 		);
 		expect(() =>
 			buildRfc822({
@@ -121,6 +118,18 @@ describe("buildRfc822", () => {
 				inReplyTo: "<x@y>\r\nBcc: attacker@evil.com",
 			}),
 		).toThrow(/In-Reply-To header/);
+		for (const field of ["bcc", "from", "references"] as const) {
+			for (const brk of ["\r", "\n"]) {
+				expect(() =>
+					buildRfc822({
+						to: "a@example.com",
+						subject: "s",
+						body: "b",
+						[field]: `<x@y>${brk}X-Evil: 1`,
+					}),
+				).toThrow(/header value/);
+			}
+		}
 	});
 
 	test("handles bodies past the fromCharCode argument limit", () => {
@@ -452,8 +461,8 @@ describe("extractBody", () => {
 
 describe("a subject that arrives carrying a line break", () => {
 	// Gmail returns some notification subjects with a trailing newline — Search
-	// Console does it on every message — and a header built from one is refused
-	// on the way out, leaving those messages impossible to answer or pass on.
+	// Console does it on every message — and a model hands it on as read, to a
+	// reply or forward or straight into a draft or send.
 	const live = "サイト aynu.org のページがインデックスに登録されない新しい要因\n";
 
 	test("replies to it", () => {
@@ -464,6 +473,45 @@ describe("a subject that arrives carrying a line break", () => {
 	test("forwards it", () => {
 		const raw = buildRfc822({ to: "a@example.com", subject: forwardSubject(live), body: "b" });
 		expect(raw).toContain("Subject: ");
+	});
+
+	test("keeps it on one line when passed straight to a draft or send", () => {
+		const raw = buildRfc822({ to: "a@example.com", subject: "Weekly digest\n", body: "b" });
+		expect(raw).toContain("Subject: Weekly digest\r\n");
+	});
+
+	test("folds a CRLF and the indentation after it to a single space", () => {
+		const raw = buildRfc822({ to: "a@example.com", subject: "first\r\n\t  second", body: "b" });
+		expect(raw).toContain("Subject: first second\r\n");
+	});
+
+	test("cannot smuggle a header through it", () => {
+		const raw = buildRfc822({ to: "a@example.com", subject: "s\nX-Evil: 1", body: "b" });
+		const head = raw.split("\r\n\r\n")[0] ?? "";
+		expect(head).toContain("Subject: s X-Evil: 1\r\n");
+		expect(head).not.toMatch(/^X-Evil:/m);
+		const bcc = buildRfc822({ to: "a@example.com", subject: "s\r\nBcc: x@evil.com", body: "b" });
+		expect((bcc.split("\r\n\r\n")[0] ?? "").match(/^Bcc:/m)).toBeNull();
+	});
+
+	test("folds a lone CR as well", () => {
+		const raw = buildRfc822({ to: "a@example.com", subject: "s\rBcc: x@evil.com", body: "b" });
+		const head = raw.split("\r\n\r\n")[0] ?? "";
+		expect(head).toContain("Subject: s Bcc: x@evil.com\r\n");
+		expect(head).not.toMatch(/^Bcc:/m);
+	});
+
+	test("folds a break in a subject that is sent encoded", () => {
+		const raw = buildRfc822({ to: "a@example.com", subject: "件名\nBcc: x@evil.com", body: "b" });
+		const head = raw.split("\r\n\r\n")[0] ?? "";
+		expect(head).toMatch(/^Subject: =\?UTF-8\?B\?/m);
+		expect(head).not.toMatch(/^Bcc:/m);
+	});
+
+	test("still refuses a NUL", () => {
+		expect(() => buildRfc822({ to: "a@example.com", subject: "s\0x", body: "b" })).toThrow(
+			/Subject header/,
+		);
 	});
 
 	test("keeps an ordinary subject as it was", () => {
