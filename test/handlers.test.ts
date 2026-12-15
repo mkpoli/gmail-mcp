@@ -477,6 +477,28 @@ function mimeText(mime: string): string {
 	);
 }
 
+describe("a subject read with a trailing newline", () => {
+	test("create_draft accepts it and writes one Subject line", async () => {
+		const { handlers } = await boot();
+		serveGmail([[/\/drafts$/, () => ({ id: "d1", message: { id: "dm1" } })]]);
+		await tool(
+			handlers,
+			"create_draft",
+		)({ to: "a@example.com", subject: "Search Console notice\n", body: "b" });
+		expect(sentMime("/drafts", "POST")).toContain("Subject: Search Console notice\r\n");
+	});
+
+	test("send_message accepts it too", async () => {
+		const { handlers } = await boot();
+		serveGmail([[/\/messages\/send/, () => ({ id: "sent", threadId: "t" })]]);
+		await tool(
+			handlers,
+			"send_message",
+		)({ to: "a@example.com", subject: "Order shipped\r\n", body: "b" });
+		expect(sentMime("/messages/send")).toContain("Subject: Order shipped\r\n");
+	});
+});
+
 describe("create_draft as a reply", () => {
 	const serve = () =>
 		serveGmail([
